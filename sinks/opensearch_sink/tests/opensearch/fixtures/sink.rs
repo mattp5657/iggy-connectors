@@ -19,6 +19,7 @@ use super::container::{
     DEFAULT_TEST_STREAM, DEFAULT_TEST_TOPIC, DEFAULT_TEST_TOPIC_2, OpenSearchContainer,
     OpenSearchOps, create_http_client, fixture_index_name,
 };
+use super::holding_proxy::HoldingProxy;
 use super::{poll_until, probe_reason};
 use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
@@ -38,6 +39,9 @@ const ENV_SINK_CREATE_INDEX_IF_NOT_EXISTS: &str =
 // flaky. `wait_for` blocks the bulk response until the write is visible,
 // exercising the `refresh` config option end-to-end.
 const ENV_SINK_REFRESH: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_REFRESH";
+const ENV_SINK_INCLUDE_METADATA: &str =
+    "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_INCLUDE_METADATA";
+const ENV_SINK_TIMEOUT: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_PLUGIN_CONFIG_TIMEOUT";
 const ENV_SINK_STREAMS_0_STREAM: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS_0_STREAM";
 const ENV_SINK_STREAMS_0_TOPICS: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS_0_TOPICS";
 const ENV_SINK_STREAMS_0_SCHEMA: &str = "IGGY_CONNECTORS_SINK_OPENSEARCH_STREAMS_0_SCHEMA";
@@ -143,6 +147,33 @@ impl OpenSearchSinkFixture {
                 message: format!("Failed to parse OpenSearch mapping: {error}"),
             })?;
         Ok(mapping[&self.index]["mappings"]["properties"].clone())
+    }
+
+    /// The `_source` of one document, read in real time rather than through
+    /// search, so it needs no refresh.
+    pub async fn document_source(&self, id: &str) -> Result<serde_json::Value, TestBinaryError> {
+        let url = format!("{}/{}/_doc/{id}", self.container().base_url, self.index);
+        let response = self.http_client.get(&url).send().await.map_err(|error| {
+            TestBinaryError::InvalidState {
+                message: format!("Failed to read OpenSearch document {id}: {error}"),
+            }
+        })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(TestBinaryError::InvalidState {
+                message: format!(
+                    "Failed to read OpenSearch document {id}: status={status}, body={body}"
+                ),
+            });
+        }
+        let document = response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|error| TestBinaryError::InvalidState {
+                message: format!("Failed to parse OpenSearch document {id}: {error}"),
+            })?;
+        Ok(document["_source"].clone())
     }
 
     /// Writes one document straight into the index, bypassing the sink.
@@ -260,6 +291,53 @@ impl TestFixture for OpenSearchIdFieldSinkFixture {
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
         let mut envs = self.inner.connectors_runtime_envs();
         envs.insert(ENV_SINK_DOCUMENT_ID_FIELD.to_string(), "_id".to_string());
+        envs
+    }
+}
+
+/// The default sink fixture behind a [`HoldingProxy`], which keeps the sink's
+/// first `_bulk` request so a test can deliver it late. It runs with
+/// `include_metadata = false`, where only the stale-write script stores the
+/// position that a late request is compared with.
+pub struct OpenSearchLateRequestSinkFixture {
+    inner: OpenSearchSinkFixture,
+    proxy: HoldingProxy,
+}
+
+impl OpenSearchLateRequestSinkFixture {
+    /// Sends the request the proxy kept to OpenSearch, and returns the `_bulk`
+    /// response.
+    pub async fn deliver_held_request(&self) -> Result<serde_json::Value, TestBinaryError> {
+        self.proxy.deliver_held_request().await
+    }
+}
+
+impl Deref for OpenSearchLateRequestSinkFixture {
+    type Target = OpenSearchSinkFixture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl TestFixture for OpenSearchLateRequestSinkFixture {
+    async fn setup() -> Result<Self, TestBinaryError> {
+        let inner = OpenSearchSinkFixture::setup().await?;
+        let proxy = HoldingProxy::start(&inner.container.base_url).await?;
+        Ok(Self { inner, proxy })
+    }
+
+    fn connectors_runtime_envs(&self) -> HashMap<String, String> {
+        let mut envs = self.inner.connectors_runtime_envs();
+        envs.extend([
+            (ENV_SINK_URL.to_string(), self.proxy.base_url.clone()),
+            (ENV_SINK_INCLUDE_METADATA.to_string(), "false".to_string()),
+            // Short, so the held request times out quickly. `wait_for` can
+            // take a whole refresh interval, which would time out as well.
+            (ENV_SINK_TIMEOUT.to_string(), "2s".to_string()),
+            (ENV_SINK_REFRESH.to_string(), "true".to_string()),
+        ]);
         envs
     }
 }

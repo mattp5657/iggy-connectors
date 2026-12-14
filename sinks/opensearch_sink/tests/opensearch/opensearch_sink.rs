@@ -16,12 +16,12 @@
 // under the License.
 
 use crate::fixtures::{
-    OpenSearchAliasSinkFixture, OpenSearchIdFieldSinkFixture, OpenSearchOps, OpenSearchSinkFixture,
-    poll_until, probe_reason,
+    OpenSearchAliasSinkFixture, OpenSearchIdFieldSinkFixture, OpenSearchLateRequestSinkFixture,
+    OpenSearchOps, OpenSearchSinkFixture, poll_until, probe_reason,
 };
 use base64::{Engine as _, engine::general_purpose};
 use bytes::Bytes;
-use iggy::prelude::{IggyMessage, Partitioning};
+use iggy::prelude::{IggyClient, IggyMessage, Partitioning};
 use iggy_common::{HeaderKey, HeaderValue, Identifier, MessageClient};
 use integration::harness::seeds;
 use integration::iggy_harness;
@@ -713,4 +713,182 @@ async fn given_alias_when_it_rolls_over_should_index_later_documents_into_new_wr
         };
         assert_eq!(hit["_index"], expected_index, "{hit}");
     }
+}
+
+// The delivery order of a stale write: the sink's first request times out, its
+// retry succeeds, a later batch writes a newer value for the same `_id`, and
+// only then the first request reaches OpenSearch.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_timed_out_request_when_it_arrives_after_a_newer_write_should_keep_the_newer_value(
+    harness: &TestHarness,
+    fixture: OpenSearchLateRequestSinkFixture,
+) {
+    let client = harness.root_client().await.unwrap();
+
+    send_json(
+        &client,
+        &[(
+            1,
+            serde_json::json!({ "order_id": "K-1", "value": "first" }),
+        )],
+    )
+    .await;
+    wait_for_value(&fixture, "K-1", "first").await;
+    send_json(
+        &client,
+        &[(
+            2,
+            serde_json::json!({ "order_id": "K-1", "value": "second" }),
+        )],
+    )
+    .await;
+    wait_for_value(&fixture, "K-1", "second").await;
+
+    let late_response = fixture
+        .deliver_held_request()
+        .await
+        .expect("deliver the request that timed out");
+
+    assert_eq!(
+        late_response["items"][0]["update"]["result"], "noop",
+        "{late_response}"
+    );
+    let stored = fixture.document_source("K-1").await.expect("read K-1");
+    assert_eq!(stored["value"], "second", "{stored}");
+    assert_eq!(stored["iggy_offset"], 1, "{stored}");
+    assert!(
+        stored.get("iggy_message_id").is_none(),
+        "only the position is stored with metadata off: {stored}"
+    );
+}
+
+async fn wait_for_value(fixture: &OpenSearchSinkFixture, id: &str, value: &str) {
+    poll_until(|| async move {
+        match fixture.document_source(id).await {
+            Ok(stored) if stored["value"] == value => Ok(()),
+            Ok(stored) => Err(format!("the document is {stored}")),
+            Err(error) => Err(probe_reason(error)),
+        }
+    })
+    .await
+    .unwrap_or_else(|reason| panic!("{id} should hold '{value}': {reason}"));
+}
+
+// The same check against a document stored by hand, with metadata on: it
+// holds a later offset from the same partition, so an older message must
+// leave it as it is.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_stored_document_from_a_later_offset_when_an_older_message_arrives_should_keep_it(
+    harness: &TestHarness,
+    fixture: OpenSearchSinkFixture,
+) {
+    let client = harness.root_client().await.unwrap();
+
+    let stored = send_after_stored_document(&client, &fixture, 0).await;
+
+    assert_eq!(stored["value"], "stored", "{stored}");
+    assert_eq!(stored["iggy_offset"], STORED_OFFSET, "{stored}");
+}
+
+// Offsets order messages only within one partition, so a message from another
+// partition replaces the stored document, as `index` would.
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/opensearch/sink.toml")),
+    seed = seeds::connector_multi_topic_stream
+)]
+async fn given_stored_document_from_another_partition_when_a_message_arrives_should_replace_it(
+    harness: &TestHarness,
+    fixture: OpenSearchSinkFixture,
+) {
+    let client = harness.root_client().await.unwrap();
+
+    let stored = send_after_stored_document(&client, &fixture, 1).await;
+
+    assert_eq!(stored["value"], "sent", "{stored}");
+}
+
+/// Well above any offset these tests reach.
+const STORED_OFFSET: u64 = 1_000_000;
+
+/// Writes `K-1` straight into the index as if from `STORED_OFFSET` of the
+/// sink's partition plus `partition_shift`, then sends an older message for
+/// `K-1` followed by a marker, and returns `K-1` once the marker is indexed.
+async fn send_after_stored_document(
+    client: &IggyClient,
+    fixture: &OpenSearchSinkFixture,
+    partition_shift: u64,
+) -> serde_json::Value {
+    send_json(client, &[(1, serde_json::json!({ "order_id": "probe" }))]).await;
+    fixture
+        .wait_for_document_count(1)
+        .await
+        .expect("the probe should be indexed");
+    let probe = fixture
+        .document_source("probe")
+        .await
+        .expect("read the probe");
+    let partition = probe["iggy_partition"]
+        .as_u64()
+        .expect("the probe should carry its partition");
+
+    fixture
+        .index_document(
+            "K-1",
+            &serde_json::json!({
+                "order_id": "K-1",
+                "value": "stored",
+                "iggy_stream": probe["iggy_stream"],
+                "iggy_topic": probe["iggy_topic"],
+                "iggy_partition": partition + partition_shift,
+                "iggy_offset": STORED_OFFSET,
+            }),
+        )
+        .await
+        .expect("store K-1");
+
+    send_json(
+        client,
+        &[
+            (2, serde_json::json!({ "order_id": "K-1", "value": "sent" })),
+            (3, serde_json::json!({ "order_id": "marker" })),
+        ],
+    )
+    .await;
+    fixture
+        .wait_for_document_count(3)
+        .await
+        .expect("the marker should be indexed");
+    fixture.document_source("K-1").await.expect("read K-1")
+}
+
+async fn send_json(client: &IggyClient, documents: &[(u128, serde_json::Value)]) {
+    let stream_id: Identifier = seeds::names::STREAM.try_into().unwrap();
+    let topic_id: Identifier = seeds::names::TOPIC.try_into().unwrap();
+    let mut messages: Vec<IggyMessage> = documents
+        .iter()
+        .map(|(id, document)| {
+            IggyMessage::builder()
+                .id(*id)
+                .payload(Bytes::from(
+                    serde_json::to_vec(document).expect("serialize"),
+                ))
+                .build()
+                .expect("build message")
+        })
+        .collect();
+    client
+        .send_messages(
+            &stream_id,
+            &topic_id,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("send messages");
 }

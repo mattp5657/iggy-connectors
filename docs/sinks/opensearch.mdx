@@ -107,6 +107,8 @@ With `include_metadata = true`, the sink writes `iggy_message_id`, `iggy_offset`
 
 With `document_id_field`, the field's value becomes the `_id`. Otherwise the sink hashes the stream, topic, partition, offset and message ID into a fixed-length `_id` prefixed `iggy_`. Bulk `index` replaces a document with the same `_id`, so a replayed or redelivered message overwrites itself instead of duplicating. Within one batch, the last message for an `_id` wins.
 
+With `document_id_field`, a request that times out can reach OpenSearch after a later batch wrote a newer value for the same `_id`. So in that mode the sink writes with a bulk `update` and a Painless script that skips a write when the stored document came from the same stream, topic and partition at a later offset. A skipped write counts neither as indexed nor as an error. A write from another partition still replaces the document, and a replay at the same offset is written again. The sink stores `iggy_stream`, `iggy_topic`, `iggy_partition` and `iggy_offset` for the check even with `include_metadata = false`. After a consumer offset reset or a recreated topic, replayed messages are skipped for any `_id` that holds a later offset. The check costs a read per write, 1.5 to 2.2 times slower than `index` in a single-node test, and runs a script that the sink stores in the cluster at `open()`, or sends inline with every document when it lacks the `cluster:admin/script/put` privilege. Generated IDs keep the plain `index` action. The [sink README](https://github.com/apache/iggy-connectors/tree/master/sinks/opensearch_sink#stale-writes) has the details.
+
 An `_id` is unique only within one concrete index. When the write index of an alias changes between two writes of the same `_id`, the alias can return both copies.
 
 ## Aliases and rollover
@@ -121,7 +123,7 @@ Without a write index, OpenSearch rejects every document while startup still suc
 
 ## Delivery semantics
 
-The sink reads the per-document results of every `_bulk` response, so one bad document does not cost the rest. HTTP 429, 5xx, client-side timeouts, refused connections and malformed responses are transient and retried up to `max_retries`, with only the documents still failing resent. Other failures, such as a mapping conflict, an index write block, 401, 403 or 413, are permanent and not retried.
+The sink reads the per-document results of every `_bulk` response, so one bad document does not cost the rest. HTTP 429, 5xx, client-side timeouts, refused connections, malformed responses and a version conflict (409) on a `document_id_field` write are transient and retried up to `max_retries`, with only the documents still failing resent. Other failures, such as a mapping conflict, an index write block, 401, 403 or 413, are permanent and not retried.
 
 **At most once (the default), a failed batch is lost.** The runtime has already committed the offset. The failed call counts in the runtime's `/stats` `errors`, the connector keeps running, and the sink logs one error with the stream, topic, partition and the offsets it did not index. Alert on `/stats` `errors`.
 

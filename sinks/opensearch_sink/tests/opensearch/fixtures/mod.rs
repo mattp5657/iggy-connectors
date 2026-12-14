@@ -22,13 +22,14 @@ use tokio::time::{Instant, sleep, timeout};
 
 mod container;
 mod failure;
+mod holding_proxy;
 mod sink;
 
 pub use container::OpenSearchOps;
 pub use failure::OpenSearchFailureFixture;
 pub use sink::{
     OpenSearchAliasSinkFixture, OpenSearchAtLeastOnceSinkFixture, OpenSearchIdFieldSinkFixture,
-    OpenSearchSinkFixture, SINK_CONSUMER_GROUP,
+    OpenSearchLateRequestSinkFixture, OpenSearchSinkFixture, SINK_CONSUMER_GROUP,
 };
 
 /// Runs `probe` every `POLL_INTERVAL` until it returns `Ok`. A probe returns

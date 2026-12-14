@@ -29,7 +29,7 @@ use iggy_connector_sdk::{
     sink_connector,
 };
 use opensearch::{
-    OpenSearch,
+    OpenSearch, PutScriptParts,
     auth::Credentials,
     cert::{Certificate, CertificateValidation},
     cluster::ClusterHealthParts,
@@ -89,6 +89,30 @@ const DEFAULT_MAX_OPEN_RETRIES: u32 = 5;
 const ENCODING_BASE64: &str = "base64";
 const GENERATED_ID_PREFIX: &str = "iggy_";
 const INDEX_ALREADY_EXISTS_ERROR: &str = "resource_already_exists_exception";
+const STALE_WRITE_SCRIPT_LANG: &str = "painless";
+/// Skips a write when the stored document came from the same stream, topic
+/// and partition at a later offset, so a request that lands late cannot
+/// replace a newer value. Offsets order messages only within one partition,
+/// so a write from anywhere else still wins, as it would with `index`. The
+/// position fields are written even with `include_metadata = false`, since
+/// the next write compares against them. One constant, so OpenSearch compiles
+/// the script once and caches it.
+const STALE_WRITE_SCRIPT: &str = "def stored = ctx._source; \
+    if (stored.iggy_offset instanceof Number && stored.iggy_partition instanceof Number \
+        && params.stream.equals(stored.iggy_stream) && params.topic.equals(stored.iggy_topic) \
+        && ((Number) stored.iggy_partition).longValue() == params.partition \
+        && ((Number) stored.iggy_offset).longValue() > params.offset) { ctx.op = 'noop'; } \
+    else { ctx._source = params.doc; \
+        ctx._source.iggy_stream = params.stream; ctx._source.iggy_topic = params.topic; \
+        ctx._source.iggy_partition = params.partition; ctx._source.iggy_offset = params.offset; }";
+/// An `update` reads the stored document and writes it back, so two sinks
+/// writing one `_id` at once can conflict where `index` would not.
+const UPDATE_RETRY_ON_CONFLICT: u32 = 3;
+/// The stored copy of `STALE_WRITE_SCRIPT` is named by a hash of its source,
+/// so sinks of two versions never run each other's script.
+const STORED_SCRIPT_ID_PREFIX: &str = "iggy_skip_stale_";
+const STORED_SCRIPT_ID_HASH_CHARS: usize = 16;
+const NOOP_RESULT: &str = "noop";
 
 /// OpenSearch rejects `_id` values longer than 512 bytes. Payload-supplied IDs
 /// are checked before the batch is built because that rejection fails the whole
@@ -263,6 +287,9 @@ pub struct OpenSearchSink {
     // When set, a failed chunk ends the call, since the runtime redelivers the
     // batch.
     at_least_once: bool,
+    // Decided at `open()`: stored in the cluster when it accepts the script,
+    // inline otherwise.
+    stale_write_script: StaleWriteScript,
 }
 
 // `OpenSearch` derives `Debug` down through its `Transport`, and
@@ -284,6 +311,7 @@ impl std::fmt::Debug for OpenSearchSink {
             )
             .field("invalid_record_warned", &self.invalid_record_warned)
             .field("at_least_once", &self.at_least_once)
+            .field("stale_write_script", &self.stale_write_script)
             .finish()
     }
 }
@@ -398,6 +426,7 @@ impl OpenSearchSink {
             missing_document_id_field_warned: AtomicBool::new(false),
             invalid_record_warned: AtomicBool::new(false),
             at_least_once: false,
+            stale_write_script: StaleWriteScript::Inline,
         }
     }
 
@@ -441,6 +470,9 @@ impl OpenSearchSink {
         let client = self.create_client(&normalized_url, ca_certificate)?;
         self.check_connectivity(&client).await?;
         self.ensure_index_exists(&client).await?;
+        if self.config.document_id_field.is_some() {
+            self.stale_write_script = self.store_stale_write_script(&client).await;
+        }
         self.client = Some(client);
 
         info!(
@@ -646,12 +678,16 @@ impl OpenSearchSink {
     /// ordinary string in that field is rejected. The templates come first
     /// because OpenSearch applies the first matching one.
     fn index_creation_body(&self) -> Result<Option<Value>, Error> {
+        // `STALE_WRITE_SCRIPT` writes `iggy_stream` and `iggy_topic` even with
+        // `include_metadata = false`, so they need the templates as well.
+        let writes_metadata =
+            self.config.include_metadata || self.config.document_id_field.is_some();
         let mut body = match &self.config.index_mapping {
             Some(mapping) => mapping.clone(),
-            None if self.config.include_metadata => Value::Object(Map::new()),
+            None if writes_metadata => Value::Object(Map::new()),
             None => return Ok(None),
         };
-        if self.config.include_metadata {
+        if writes_metadata {
             prepend_metadata_templates(&mut body)?;
         }
         Ok(Some(body))
@@ -694,6 +730,51 @@ impl OpenSearchSink {
         Err(map_status_error("index creation", status, &body))
     }
 
+    /// Stores `STALE_WRITE_SCRIPT` in the cluster, so a bulk line names it by
+    /// ID instead of repeating its source for every document. A cluster that
+    /// refuses, for example without `cluster:admin/script/put`, still gets the
+    /// check through the inline script.
+    async fn store_stale_write_script(&self, client: &OpenSearch) -> StaleWriteScript {
+        let id = stored_script_id();
+        match self
+            .retry_on_open("stale write script storage", || {
+                self.put_stale_write_script(client, &id)
+            })
+            .await
+        {
+            Ok(()) => StaleWriteScript::Stored(id),
+            Err(error) => {
+                warn!(
+                    "OpenSearch sink connector ID: {}: could not store the stale write script as '{id}', sending it inline with every document instead: {error}",
+                    self.id
+                );
+                StaleWriteScript::Inline
+            }
+        }
+    }
+
+    async fn put_stale_write_script(&self, client: &OpenSearch, id: &str) -> Result<(), Error> {
+        let response = client
+            .put_script(PutScriptParts::Id(id))
+            .body(json!({
+                "script": { "lang": STALE_WRITE_SCRIPT_LANG, "source": STALE_WRITE_SCRIPT }
+            }))
+            .send()
+            .await
+            .map_err(|error| map_client_error("stale write script storage", error))?;
+
+        let status = response.status_code();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(map_status_error(
+            "stale write script storage",
+            status,
+            &body,
+        ))
+    }
+
     fn prepare_document(
         &self,
         topic_metadata: &TopicMetadata,
@@ -720,20 +801,23 @@ impl OpenSearchSink {
             }
         };
 
-        let id = match self.document_id_from_field(&document)? {
+        let (id, keyed) = match self.document_id_from_field(&document)? {
             Some(id) => {
                 // OpenSearch rejects `_id` in the body, and its value lives on
                 // as the document `_id`, so nothing is lost.
                 if self.config.document_id_field.as_deref() == Some(ID_METADATA_FIELD) {
                     document.remove(ID_METADATA_FIELD);
                 }
-                id
+                (id, true)
             }
-            None => generated_document_id(
-                topic_metadata,
-                messages_metadata,
-                message.offset,
-                message.id,
+            None => (
+                generated_document_id(
+                    topic_metadata,
+                    messages_metadata,
+                    message.offset,
+                    message.id,
+                ),
+                false,
             ),
         };
 
@@ -747,7 +831,22 @@ impl OpenSearchSink {
             );
         }
 
-        PreparedDocument::new(&self.config.index, id, message.offset, &document)
+        // A generated `_id` belongs to one message, so a late copy rewrites
+        // the same content and needs no check.
+        let write = if keyed {
+            BulkWrite::SkipStale {
+                position: MessagePosition {
+                    stream: &topic_metadata.stream,
+                    topic: &topic_metadata.topic,
+                    partition: messages_metadata.partition_id,
+                    offset: message.offset,
+                },
+                script: &self.stale_write_script,
+            }
+        } else {
+            BulkWrite::Index
+        };
+        PreparedDocument::new(&self.config.index, id, message.offset, &document, write)
     }
 
     fn log_invalid_record(&self, error: &Error) {
@@ -829,6 +928,7 @@ impl OpenSearchSink {
             );
         }
         let mut indexed = 0;
+        let mut stale = 0;
         let mut failed_offsets = Vec::new();
         // At most once, stopping early would lose the remaining chunks, and the
         // first error is kept as the one to act on. At least once, the runtime
@@ -843,6 +943,7 @@ impl OpenSearchSink {
         for chunk in chunks {
             let outcome = self.index_chunk(client, chunk).await;
             indexed += outcome.indexed;
+            stale += outcome.stale;
             if let Some(error) = outcome.error(&self.config.index) {
                 first_error = first_error.take().or(Some(error));
             }
@@ -857,11 +958,17 @@ impl OpenSearchSink {
                 break;
             }
         }
+        if stale > 0 {
+            debug!(
+                "OpenSearch sink with ID: {} skipped {stale} stale writes, whose _id already holds a later offset from the same partition",
+                self.id
+            );
+        }
 
         match first_error {
             Some(error) => Err(PartialIndexError {
                 indexed,
-                not_attempted: documents.len() - indexed - failed_offsets.len(),
+                not_attempted: documents.len() - indexed - stale - failed_offsets.len(),
                 failed_offsets,
                 error,
             }),
@@ -919,6 +1026,7 @@ impl OpenSearchSink {
                             // yet accepted) is failed by this non-transient status.
                             outcome.merge(BulkOutcome {
                                 indexed: 0,
+                                stale: 0,
                                 failed_offsets: offsets_of(&pending),
                                 transient: false,
                                 first_failure: Some(error.to_string()),
@@ -943,6 +1051,7 @@ impl OpenSearchSink {
                                     // is settled by a later attempt.
                                     outcome.merge(BulkOutcome {
                                         indexed: attempt.indexed,
+                                        stale: attempt.stale,
                                         failed_offsets: attempt
                                             .permanent
                                             .iter()
@@ -1009,6 +1118,7 @@ impl OpenSearchSink {
             if retries >= self.config.max_retries {
                 outcome.merge(BulkOutcome {
                     indexed: 0,
+                    stale: 0,
                     failed_offsets: offsets_of(&pending),
                     transient: true,
                     first_failure: Some(format!(
@@ -1249,26 +1359,55 @@ struct PreparedDocument {
     /// Also inside `lines`, but kept apart for the per-batch dedup by `_id`.
     id: String,
     offset: u64,
-    /// The `index` action line and the document source, each ending in a newline.
+    /// The action line and its body line, each ending in a newline.
     lines: Bytes,
 }
 
 impl PreparedDocument {
-    fn new(index: &str, id: String, offset: u64, document: &impl Serialize) -> Result<Self, Error> {
+    fn new<D: Serialize>(
+        index: &str,
+        id: String,
+        offset: u64,
+        document: &D,
+        write: BulkWrite<'_>,
+    ) -> Result<Self, Error> {
         let mut lines = Vec::new();
-        serde_json::to_writer(
-            &mut lines,
-            &BulkActionLine {
-                index: BulkActionTarget { index, id: &id },
-            },
-        )
-        .map_err(|error| {
+        let action = match write {
+            BulkWrite::Index => BulkActionLine::Index(BulkActionTarget {
+                index,
+                id: &id,
+                retry_on_conflict: None,
+            }),
+            BulkWrite::SkipStale { .. } => BulkActionLine::Update(BulkActionTarget {
+                index,
+                id: &id,
+                retry_on_conflict: Some(UPDATE_RETRY_ON_CONFLICT),
+            }),
+        };
+        serde_json::to_writer(&mut lines, &action).map_err(|error| {
             Error::Serialization(format!(
                 "Failed to serialize OpenSearch bulk action: {error}"
             ))
         })?;
         lines.push(b'\n');
-        serde_json::to_writer(&mut lines, document).map_err(|error| {
+        let body = match write {
+            BulkWrite::Index => serde_json::to_writer(&mut lines, document),
+            BulkWrite::SkipStale { position, script } => serde_json::to_writer(
+                &mut lines,
+                &SkipStaleUpsert {
+                    scripted_upsert: true,
+                    upsert: EmptyObject {},
+                    script: SkipStaleScript {
+                        script: script.into(),
+                        params: SkipStaleParams {
+                            position,
+                            doc: document,
+                        },
+                    },
+                },
+            ),
+        };
+        body.map_err(|error| {
             Error::Serialization(format!("Failed to serialize OpenSearch document: {error}"))
         })?;
         lines.push(b'\n');
@@ -1335,6 +1474,7 @@ struct PartialIndexError {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct BulkOutcome {
     indexed: usize,
+    stale: usize,
     failed_offsets: Vec<u64>,
     transient: bool,
     first_failure: Option<String>,
@@ -1345,6 +1485,7 @@ impl BulkOutcome {
     /// that a transient reason replaces a permanent one.
     fn merge(&mut self, other: BulkOutcome) {
         self.indexed += other.indexed;
+        self.stale += other.stale;
         self.failed_offsets.extend(other.failed_offsets);
         // A transient outcome is retried, so its reason must be transient too.
         self.first_failure = if other.transient && !self.transient {
@@ -1360,7 +1501,7 @@ impl BulkOutcome {
         let failed = self.failed_offsets.len();
         let message = format!(
             "OpenSearch bulk indexing into '{index}' failed for {failed} of {} documents: {failure}",
-            failed + self.indexed
+            failed + self.indexed + self.stale
         );
         Some(if self.transient {
             Error::HttpRequestFailed(message)
@@ -1376,6 +1517,8 @@ impl BulkOutcome {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct BulkAttempt {
     indexed: usize,
+    /// Skipped because the stored document is newer. Neither indexed nor failed.
+    stale: usize,
     permanent: Vec<usize>,
     first_permanent_failure: Option<String>,
     retryable: Vec<usize>,
@@ -1389,6 +1532,7 @@ impl BulkAttempt {
     fn into_outcome(self, sent: &[&PreparedDocument]) -> BulkOutcome {
         BulkOutcome {
             indexed: self.indexed,
+            stale: self.stale,
             failed_offsets: self
                 .permanent
                 .iter()
@@ -1454,9 +1598,39 @@ impl std::fmt::Display for OffsetRanges<'_> {
     }
 }
 
+/// How a document is written. `SkipStale` is used for a `document_id_field`
+/// value, which a later message can reuse with a newer value.
+#[derive(Debug, Clone, Copy)]
+enum BulkWrite<'a> {
+    Index,
+    SkipStale {
+        position: MessagePosition<'a>,
+        script: &'a StaleWriteScript,
+    },
+}
+
+/// How a bulk line refers to `STALE_WRITE_SCRIPT`.
+#[derive(Debug, PartialEq, Eq)]
+enum StaleWriteScript {
+    Inline,
+    /// The ID it was stored under at `open()`.
+    Stored(String),
+}
+
+/// Where a message sits in Iggy, compared by `STALE_WRITE_SCRIPT`.
+#[derive(Debug, Clone, Copy, Serialize)]
+struct MessagePosition<'a> {
+    stream: &'a str,
+    topic: &'a str,
+    partition: u32,
+    offset: u64,
+}
+
 #[derive(Serialize)]
-struct BulkActionLine<'a> {
-    index: BulkActionTarget<'a>,
+#[serde(rename_all = "snake_case")]
+enum BulkActionLine<'a> {
+    Index(BulkActionTarget<'a>),
+    Update(BulkActionTarget<'a>),
 }
 
 #[derive(Serialize)]
@@ -1465,6 +1639,58 @@ struct BulkActionTarget<'a> {
     index: &'a str,
     #[serde(rename = "_id")]
     id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_on_conflict: Option<u32>,
+}
+
+/// The body of an `update` that runs `STALE_WRITE_SCRIPT` whether or not the
+/// document exists, so the first write and every later one take one path.
+#[derive(Serialize)]
+struct SkipStaleUpsert<'a, D> {
+    scripted_upsert: bool,
+    upsert: EmptyObject,
+    script: SkipStaleScript<'a, D>,
+}
+
+#[derive(Serialize)]
+struct EmptyObject {}
+
+#[derive(Serialize)]
+struct SkipStaleScript<'a, D> {
+    #[serde(flatten)]
+    script: ScriptReference<'a>,
+    params: SkipStaleParams<'a, D>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ScriptReference<'a> {
+    Inline {
+        lang: &'static str,
+        source: &'static str,
+    },
+    Stored {
+        id: &'a str,
+    },
+}
+
+impl<'a> From<&'a StaleWriteScript> for ScriptReference<'a> {
+    fn from(script: &'a StaleWriteScript) -> Self {
+        match script {
+            StaleWriteScript::Inline => ScriptReference::Inline {
+                lang: STALE_WRITE_SCRIPT_LANG,
+                source: STALE_WRITE_SCRIPT,
+            },
+            StaleWriteScript::Stored(id) => ScriptReference::Stored { id },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SkipStaleParams<'a, D> {
+    #[serde(flatten)]
+    position: MessagePosition<'a>,
+    doc: &'a D,
 }
 
 /// Concatenates the `_bulk` NDJSON payload (alternating action line and
@@ -1511,19 +1737,21 @@ struct BulkResponseBody {
     items: Vec<BulkItem>,
 }
 
-/// One `_bulk` response item, e.g. `{"index": {"status": 201}}`. `index` is
-/// hardcoded rather than kept dynamic: this sink only ever sends `index`
-/// actions (`build_bulk_body`), and OpenSearch always echoes back the same
-/// action verb it was sent, so the response key is guaranteed. Unknown keys
-/// (never expected, but not fatal) are ignored regardless of position.
+/// One `_bulk` response item, e.g. `{"index": {"status": 201}}`. OpenSearch
+/// echoes the action it was sent, and this sink sends only `index` and
+/// `update`. Unknown keys (never expected, but not fatal) are ignored
+/// regardless of position.
 #[derive(Debug, Default, Deserialize)]
 struct BulkItem {
     index: Option<BulkItemResult>,
+    update: Option<BulkItemResult>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct BulkItemResult {
     status: Option<u16>,
+    /// `noop` when `STALE_WRITE_SCRIPT` skipped a stale write.
+    result: Option<String>,
     error: Option<BulkItemErrorDetail>,
 }
 
@@ -1587,7 +1815,7 @@ fn parse_bulk_response(
     let trusts_clean_flag = !response.errors.unwrap_or(true);
     let mut attempt = BulkAttempt::default();
     for (position, item) in items.iter().enumerate() {
-        let Some(result) = item.index.as_ref() else {
+        let Some(result) = item.index.as_ref().or(item.update.as_ref()) else {
             return Err(BulkResponseError::MalformedItem { position });
         };
 
@@ -1600,7 +1828,11 @@ fn parse_bulk_response(
             return Err(BulkResponseError::MalformedItem { position });
         };
         if result.error.is_none() && status.is_success() {
-            attempt.indexed += 1;
+            if result.result.as_deref() == Some(NOOP_RESULT) {
+                attempt.stale += 1;
+            } else {
+                attempt.indexed += 1;
+            }
             continue;
         }
 
@@ -1623,7 +1855,11 @@ fn parse_bulk_response(
         // contradictory shape the `errors: false` check above treats as untrusted.
         // Retryable, not permanent: OpenSearch may have indexed the document
         // already, and a resend is safe (idempotent by `_id`).
-        if status.is_success() || is_transient_status(status) {
+        // An `update` answers 409 once `retry_on_conflict` runs out, when other
+        // writers kept changing the document between its read and its write.
+        // A resend runs `STALE_WRITE_SCRIPT` against whatever is stored by then.
+        let lost_update_race = item.update.is_some() && status == StatusCode::CONFLICT;
+        if status.is_success() || is_transient_status(status) || lost_update_race {
             attempt.retryable.push(position);
             attempt.first_retryable_failure.get_or_insert_with(failure);
             continue;
@@ -1827,6 +2063,14 @@ fn generated_document_id(
     let bytes =
         serde_json::to_vec(&components).expect("generated document ID components always serialize");
     format!("{GENERATED_ID_PREFIX}{}", calculate_256(&bytes))
+}
+
+fn stored_script_id() -> String {
+    let hash = calculate_256(STALE_WRITE_SCRIPT.as_bytes());
+    format!(
+        "{STORED_SCRIPT_ID_PREFIX}{}",
+        &hash[..STORED_SCRIPT_ID_HASH_CHARS]
+    )
 }
 
 fn is_transient_error(error: &Error) -> bool {
@@ -2149,15 +2393,26 @@ mod tests {
             self.line(0)
         }
 
+        /// The document source, unwrapped from the script params of an `update`.
         fn document(&self) -> Value {
-            self.line(1)
+            let body = self.line(1);
+            if self.action().get("update").is_some() {
+                return body["script"]["params"]["doc"].clone();
+            }
+            body
         }
     }
 
     /// A document prepared for `TEST_INDEX`, the index of `base_config`.
     fn prepared_document(id: &str, offset: u64, document: Value) -> PreparedDocument {
-        PreparedDocument::new(TEST_INDEX, id.to_string(), offset, &document)
-            .expect("prepare test document")
+        PreparedDocument::new(
+            TEST_INDEX,
+            id.to_string(),
+            offset,
+            &document,
+            BulkWrite::Index,
+        )
+        .expect("prepare test document")
     }
 
     fn topic_metadata() -> TopicMetadata {
@@ -3061,6 +3316,66 @@ mod tests {
     }
 
     #[test]
+    fn given_stored_stale_write_script_should_name_it_by_id_instead_of_its_source() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        let mut sink = sink_with_config(config);
+        sink.stale_write_script = StaleWriteScript::Stored(stored_script_id());
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(simd_json::json!({ "order_id": "A-1" }))),
+            )
+            .expect("prepare document");
+
+        let script = &prepared.line(1)["script"];
+        assert_eq!(script["id"], stored_script_id());
+        assert_eq!(script["params"]["offset"], 11);
+        assert!(
+            script.get("source").is_none() && script.get("lang").is_none(),
+            "{script}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_cluster_that_stores_the_stale_write_script_should_refer_to_it_by_id() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 0);
+        Mock::given(method("PUT"))
+            .and(path(format!("/_scripts/{}", stored_script_id())))
+            .and(body_json(json!({
+                "script": { "lang": "painless", "source": STALE_WRITE_SCRIPT }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "acknowledged": true })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let script = sink.store_stale_write_script(&mock_client(&sink)).await;
+
+        assert_eq!(script, StaleWriteScript::Stored(stored_script_id()));
+    }
+
+    // A user without `cluster:admin/script/put` still gets the check.
+    #[tokio::test]
+    async fn given_cluster_that_refuses_the_stale_write_script_should_send_it_inline() {
+        let server = MockServer::start().await;
+        let sink = mock_bulk_sink(&server, 0);
+        Mock::given(method("PUT"))
+            .and(path(format!("/_scripts/{}", stored_script_id())))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let script = sink.store_stale_write_script(&mock_client(&sink)).await;
+
+        assert_eq!(script, StaleWriteScript::Inline);
+    }
+
+    #[test]
     fn given_missing_document_id_field_should_fall_back_to_generated_id() {
         let mut config = base_config();
         config.document_id_field = Some("order_id".to_string());
@@ -3073,6 +3388,45 @@ mod tests {
             .expect("prepare document");
 
         assert_eq!(prepared.id, expected_id);
+        assert_eq!(prepared.action()["index"]["_id"], expected_id);
+    }
+
+    #[test]
+    fn given_document_id_field_should_prepare_an_update_that_skips_stale_writes() {
+        let mut config = base_config();
+        config.document_id_field = Some("order_id".to_string());
+        config.include_metadata = Some(false);
+        let sink = sink_with_config(config);
+
+        let prepared = sink
+            .prepare_document(
+                &topic_metadata(),
+                &messages_metadata(),
+                message(Payload::Json(
+                    simd_json::json!({ "order_id": "A-1", "name": "Alice" }),
+                )),
+            )
+            .expect("prepare document");
+
+        assert_eq!(
+            prepared.action(),
+            json!({ "update": { "_index": TEST_INDEX, "_id": "A-1", "retry_on_conflict": 3 } })
+        );
+        let body = prepared.line(1);
+        assert_eq!(body["scripted_upsert"], true);
+        assert_eq!(body["upsert"], json!({}));
+        assert_eq!(body["script"]["lang"], "painless");
+        assert_eq!(body["script"]["source"], STALE_WRITE_SCRIPT);
+        let params = &body["script"]["params"];
+        assert_eq!(params["stream"], "orders.stream");
+        assert_eq!(params["topic"], "created/topic");
+        assert_eq!(params["partition"], 7);
+        assert_eq!(params["offset"], 11);
+        assert_eq!(
+            params["doc"],
+            json!({ "order_id": "A-1", "name": "Alice" }),
+            "the script adds the position, so the document is sent without it"
+        );
     }
 
     #[test]
@@ -3411,6 +3765,44 @@ mod tests {
     }
 
     #[test]
+    fn given_update_items_should_count_a_noop_as_stale_not_indexed() {
+        let response = json!({
+            "errors": false,
+            "items": [
+                { "update": { "_id": "a", "_version": 1, "result": "created", "status": 201 } },
+                { "update": { "_id": "b", "_version": 2, "result": "updated", "status": 200 } },
+                { "update": { "_id": "c", "_version": 2, "result": "noop", "status": 200 } }
+            ]
+        });
+
+        let attempt = parsed(&response, 3).expect("well-formed response");
+
+        assert_eq!(attempt.indexed, 2);
+        assert_eq!(attempt.stale, 1);
+        assert!(attempt.permanent.is_empty() && attempt.retryable.is_empty());
+    }
+
+    // Only an `update` reads before it writes, so only its 409 is a lost race
+    // that a resend settles.
+    #[test]
+    fn given_version_conflict_should_retry_an_update_item_and_fail_an_index_item() {
+        let conflict = json!({
+            "_id": "a",
+            "status": 409,
+            "error": { "type": "version_conflict_engine_exception", "reason": "version conflict" }
+        });
+        let response = json!({
+            "errors": true,
+            "items": [{ "update": conflict }, { "index": conflict }]
+        });
+
+        let attempt = parsed(&response, 2).expect("well-formed response");
+
+        assert_eq!(attempt.retryable, [0]);
+        assert_eq!(attempt.permanent, [1]);
+    }
+
+    #[test]
     fn given_clean_bulk_response_should_count_every_document_as_indexed() {
         let response = json!({
             "took": 4,
@@ -3427,6 +3819,7 @@ mod tests {
             attempt,
             BulkAttempt {
                 indexed: 2,
+                stale: 0,
                 permanent: Vec::new(),
                 first_permanent_failure: None,
                 retryable: Vec::new(),
@@ -3599,6 +3992,7 @@ mod tests {
     fn given_merged_outcomes_of_one_class_should_accumulate_totals_and_keep_first_failure() {
         let mut outcome = BulkOutcome {
             indexed: 2,
+            stale: 0,
             failed_offsets: vec![1],
             transient: false,
             first_failure: Some("first".to_string()),
@@ -3606,6 +4000,7 @@ mod tests {
 
         outcome.merge(BulkOutcome {
             indexed: 3,
+            stale: 0,
             failed_offsets: vec![2, 3, 4, 5],
             transient: false,
             first_failure: Some("second".to_string()),
@@ -3615,6 +4010,7 @@ mod tests {
             outcome,
             BulkOutcome {
                 indexed: 5,
+                stale: 0,
                 failed_offsets: vec![1, 2, 3, 4, 5],
                 transient: false,
                 first_failure: Some("first".to_string()),
@@ -3626,6 +4022,7 @@ mod tests {
     fn given_permanent_then_transient_outcome_when_merged_should_report_the_transient_reason() {
         let mut outcome = BulkOutcome {
             indexed: 0,
+            stale: 0,
             failed_offsets: vec![1],
             transient: false,
             first_failure: Some("mapping conflict".to_string()),
@@ -3633,6 +4030,7 @@ mod tests {
 
         outcome.merge(BulkOutcome {
             indexed: 0,
+            stale: 0,
             failed_offsets: vec![2],
             transient: true,
             first_failure: Some("queue full".to_string()),
@@ -3648,6 +4046,7 @@ mod tests {
 
         outcome.merge(BulkOutcome {
             indexed: 1,
+            stale: 0,
             failed_offsets: vec![7],
             transient: false,
             first_failure: Some("only".to_string()),
@@ -3989,9 +4388,14 @@ mod tests {
     #[test]
     fn given_document_id_with_json_special_characters_should_be_escaped_not_corrupted() {
         let index = "iggy_probe";
-        let document =
-            PreparedDocument::new(index, "a\"b\\c\nd".to_string(), 0, &json!({ "value": 1 }))
-                .expect("prepare document");
+        let document = PreparedDocument::new(
+            index,
+            "a\"b\\c\nd".to_string(),
+            0,
+            &json!({ "value": 1 }),
+            BulkWrite::Index,
+        )
+        .expect("prepare document");
 
         let body = build_bulk_body(&[&document]);
         let mut lines = std::str::from_utf8(&body).expect("valid utf8").lines();
@@ -4324,6 +4728,46 @@ mod tests {
 
         assert_eq!(sink.documents_indexed.load(Ordering::Relaxed), 1);
         assert_eq!(sink.errors_count.load(Ordering::Relaxed), 1);
+    }
+
+    // A stale write is a 200 `noop`, so at least once it must not fail the
+    // call, and it counts neither as indexed nor as an error.
+    #[tokio::test]
+    async fn given_at_least_once_when_a_write_is_stale_should_succeed_without_counting_it() {
+        let server = MockServer::start().await;
+        let mut sink = mock_bulk_sink(&server, 0);
+        sink.config.document_id_field = Some("order_id".to_string());
+        sink.enable_at_least_once()
+            .expect("the sink supports at least once");
+        sink.client = Some(mock_client(&sink));
+
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "errors": false,
+                "items": [
+                    { "update": { "_id": "A-1", "status": 201, "result": "created" } },
+                    { "update": { "_id": "A-2", "status": 200, "result": "noop" } }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let messages = ["A-1", "A-2"]
+            .into_iter()
+            .zip(1..)
+            .map(|(order_id, offset)| ConsumedMessage {
+                offset,
+                ..message(Payload::Json(simd_json::json!({ "order_id": order_id })))
+            })
+            .collect();
+        sink.consume(&topic_metadata(), messages_metadata(), messages)
+            .await
+            .expect("a stale write should not fail the call");
+
+        assert_eq!(sink.documents_indexed.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.errors_count.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -6129,6 +6573,29 @@ mod tests {
             .expect("valid body");
 
         assert_eq!(body, None);
+    }
+
+    // The stale-write check writes `iggy_stream` and `iggy_topic` with metadata
+    // off, so they still need their string templates.
+    #[test]
+    fn given_metadata_disabled_with_document_id_field_should_still_add_the_templates() {
+        let mut config = base_config();
+        config.include_metadata = Some(false);
+        config.document_id_field = Some("order_id".to_string());
+
+        let body = sink_with_config(config)
+            .index_creation_body()
+            .expect("valid body")
+            .expect("a body with the templates");
+
+        let names: Vec<&str> = body["mappings"]["dynamic_templates"]
+            .as_array()
+            .expect("dynamic_templates")
+            .iter()
+            .filter_map(|template| template.as_object()?.keys().next().map(String::as_str))
+            .collect();
+        assert!(names.contains(&"iggy_stream_string"), "{names:?}");
+        assert!(names.contains(&"iggy_topic_string"), "{names:?}");
     }
 
     #[test]

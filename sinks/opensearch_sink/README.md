@@ -247,6 +247,48 @@ copies count neither as indexed nor as errors. If the newest copy is then
 rejected permanently, the older copies are not written either, and skipping
 its offset at least once skips them too.
 
+#### Stale Writes
+
+A request that times out can still reach OpenSearch later, after the retry
+and after a later batch has written a newer value for the same `_id`. A plain
+`index` would then put the older value back. So with `document_id_field`, the
+sink writes each document with a bulk `update` that runs a Painless script,
+and the script skips the write when the stored document came from the same
+stream, topic and partition at a later offset. A skipped write comes back as
+`noop` and counts neither as indexed nor as an error, so at least once it
+does not stop the topic.
+
+- Offsets order messages only within one partition, so a write from another
+  partition or topic always replaces the stored document, as `index` would.
+- A replay at the same offset is written again.
+- The script reads `iggy_stream`, `iggy_topic`, `iggy_partition` and
+  `iggy_offset` from the stored document, and writes them even with
+  `include_metadata = false`. A document without them, for example one
+  written before this sink, is replaced by the first write.
+- After the consumer offset is moved back with `iggy consumer-offset set`, or
+  the topic is recreated and its offsets start again, the replayed messages
+  are skipped for every `_id` that holds a later offset. Delete those
+  documents, or reindex into a new index, to write them again.
+- Each write reads the stored document first, so indexing is slower than with
+  `index`: 1.5 to 2.2 times in a single-node test. A generated `_id`
+  belongs to one message, including the fallback when the field is missing,
+  so those documents keep the plain `index` action.
+- At `open()` the sink stores the script in the cluster as
+  `iggy_skip_stale_<hash of its source>`, so a bulk request names it by ID
+  instead of repeating it for every document. That needs the
+  `cluster:admin/script/put` privilege. When the cluster refuses, the sink
+  logs a warning and sends the script inline, which adds about 550 bytes to
+  every document of a bulk request and needs `inline` in
+  `script.allowed_types`, as it is by default. When neither works, every
+  write fails permanently.
+- Do not delete the stored script while a sink runs. Its writes then fail
+  permanently until the sink restarts and stores the script again.
+- An index with `"dynamic": "strict"` must map the four fields above, even
+  with `include_metadata = false`. Otherwise every write fails permanently.
+- An `update` can lose a race with another writer of the same `_id`.
+  OpenSearch retries it three times itself, and a version conflict (409) that
+  still comes back is transient, so the sink resends the document.
+
 OpenSearch rejects a document whose body has a top-level metadata field such
 as `_id` or `_routing`. Payloads that already carry their own `_id`, such as
 MongoDB- or CDC-shaped JSON, can set `document_id_field = "_id"`: the value
@@ -322,7 +364,8 @@ another kind:
 
 The templates are placed ahead of any `dynamic_templates` in
 `index_mapping`, a template whose name is already there is not added again,
-and all eight are skipped when `include_metadata = false`. An index that
+and all eight are skipped when `include_metadata = false` and no
+`document_id_field` is set. An index that
 already exists keeps its mapping, so add the templates to it by hand.
 Updating a mapping replaces its whole `dynamic_templates` list, so read the
 current list first with `GET <index>/_mapping`, put these eight ahead of its
@@ -684,7 +727,8 @@ Within a single `consume()` call, a `_bulk` request can return HTTP 200 while
 individual documents fail. This connector parses the per-item `items[]`
 results rather than trusting the top-level status, so a batch with one bad
 document among many still indexes the valid ones. Item failures are
-classified as retryable (HTTP 429/5xx, or a 2xx item that carries an error)
+classified as retryable (HTTP 429/5xx, a 2xx item that carries an error, or
+a 409 on an `update` item, see [Stale Writes](#stale-writes))
 or permanent (everything else, including OpenSearch mapping/parsing
 errors). Retryable items are resent on their own, under the same
 `max_retries` and backoff bounds that govern a whole-request failure, so a
