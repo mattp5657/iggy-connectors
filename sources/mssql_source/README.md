@@ -121,10 +121,9 @@ denied it. This was tested on SQL Server 2022.
 
 The capture and cleanup jobs run under SQL Server Agent, not under this login.
 
-The integration tests `restricted_login_with_documented_grants_streams_changes`,
-`restricted_login_without_gating_role_fails_source_initialization` and
-`restricted_login_starts_on_newer_instance_once_cleanup_levels_the_older` run the connector as a login with exactly
-these grants, denied `VIEW ANY DATABASE`.
+The integration tests run the connector as a login with these grants, denied `VIEW ANY DATABASE`. Some start it with
+every grant of the script, and some without the gating role membership, to cover what the connector reports when that
+is missing.
 
 ---
 
