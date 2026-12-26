@@ -42,12 +42,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::time::{Instant, sleep};
+use tokio::time::error::Elapsed;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 const API_KEY: &str = "test-api-key";
 const SOURCE_KEY: &str = "mssql";
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(60);
+// One `/stats` request may take this long. A wait loop then asks again.
+const STATS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(180);
 // Time for a duplicate or a late row to show up after the expected count is reached.
 const SETTLE_TIME: Duration = Duration::from_secs(2);
@@ -843,8 +846,9 @@ async fn iggy_restart_redelivers_changes_once_without_runtime_restart(
     wait_until_running(harness).await;
     let http = Client::new();
     let runtime = harness.connectors_runtime().expect("connectors runtime");
-    let errors_before = source_stats(&http, runtime)
+    let errors_before = timeout(STATUS_TIMEOUT, source_stats(&http, runtime))
         .await
+        .expect("source stats within the status timeout")
         .expect("source stats")
         .errors;
 
@@ -2713,16 +2717,18 @@ async fn assert_stops_with(harness: &TestHarness, marker: &str) {
 
 async fn wait_for_errors(http: &Client, runtime: &ConnectorsRuntimeHandle, minimum: u64) {
     let deadline = Instant::now() + STATUS_TIMEOUT;
+    let mut timed_out = 0;
     while Instant::now() < deadline {
-        if source_stats(http, runtime)
-            .await
-            .is_some_and(|stats| stats.errors >= minimum)
-        {
-            return;
+        match source_stats_by(deadline, http, runtime).await {
+            Ok(Some(stats)) if stats.errors >= minimum => return,
+            Ok(_) => {}
+            Err(_) => timed_out += 1,
         }
         sleep(POLL_INTERVAL).await;
     }
-    panic!("MSSQL source did not record {minimum} errors within {STATUS_TIMEOUT:?}");
+    panic!(
+        "MSSQL source did not record {minimum} errors within {STATUS_TIMEOUT:?}, {timed_out} /stats requests timed out"
+    );
 }
 
 /// Polls until `want` changes arrived, then waits [`SETTLE_TIME`] for anything extra.
@@ -2826,6 +2832,18 @@ fn advance_offset(consumer: &str, next: u64) {
         .insert(consumer.to_owned(), next);
 }
 
+/// The stats as `source_stats` gives them. `Err` when the request was still running after
+/// [`STATS_REQUEST_TIMEOUT`] or at `deadline`, whichever comes first. The client has no timeout of
+/// its own, so a `/stats` that stalls would keep a wait loop from reaching its deadline.
+async fn source_stats_by(
+    deadline: Instant,
+    http: &Client,
+    runtime: &ConnectorsRuntimeHandle,
+) -> Result<Option<ConnectorStats>, Elapsed> {
+    let attempt_deadline = deadline.min(Instant::now() + STATS_REQUEST_TIMEOUT);
+    timeout_at(attempt_deadline, source_stats(http, runtime)).await
+}
+
 async fn source_stats(http: &Client, runtime: &ConnectorsRuntimeHandle) -> Option<ConnectorStats> {
     let stats = http
         .get(format!("{}/stats", runtime.http_url()))
@@ -2849,8 +2867,13 @@ async fn wait_for_status(
 ) {
     let deadline = Instant::now() + STATUS_TIMEOUT;
     let mut last = None;
+    let mut timed_out = 0;
     while Instant::now() < deadline {
-        last = source_stats(http, runtime).await.map(|stats| stats.status);
+        // A request that timed out says nothing about the status, so the last one seen stays.
+        match source_stats_by(deadline, http, runtime).await {
+            Ok(stats) => last = stats.map(|stats| stats.status),
+            Err(_) => timed_out += 1,
+        }
         if last == Some(expected) {
             return;
         }
@@ -2858,7 +2881,7 @@ async fn wait_for_status(
     }
     let (stdout, stderr) = runtime.collect_logs();
     panic!(
-        "MSSQL source did not reach {expected:?} within {STATUS_TIMEOUT:?}, last status {last:?}\n{stdout}\n{stderr}"
+        "MSSQL source did not reach {expected:?} within {STATUS_TIMEOUT:?}, last status {last:?}, {timed_out} /stats requests timed out\n{stdout}\n{stderr}"
     );
 }
 
