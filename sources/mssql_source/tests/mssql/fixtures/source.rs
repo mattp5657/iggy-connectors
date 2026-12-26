@@ -62,7 +62,8 @@ const DATABASE_PREFIX_PATTERN: &str = "iggy[_]test[_]%";
 const STALE_DATABASE_MINUTES: u32 = 30;
 const JOB_CONTROL_ATTEMPTS: u32 = 60;
 const JOB_CONTROL_INTERVAL: Duration = Duration::from_millis(500);
-const CHANGE_ROWS_TIMEOUT: Duration = Duration::from_secs(120);
+// How long a wait for the capture job may take, connection and queries included.
+const CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const BACKUP_DIRECTORY: &str = "/var/opt/mssql/data";
 // A server that stops answering during teardown must not hang the test.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -555,14 +556,14 @@ impl MssqlSourceFixture {
                 sleep(JOB_CONTROL_INTERVAL).await;
             }
         };
-        let finished = timeout_at(Instant::now() + CHANGE_ROWS_TIMEOUT, counting).await;
+        let finished = timeout_at(Instant::now() + CAPTURE_WAIT_TIMEOUT, counting).await;
         let last = seen.map_or_else(
             || "no count returned".to_string(),
             |counted| format!("the last count that returned was {counted}"),
         );
         assert!(
             finished.is_ok(),
-            "waited for {count} change rows of {capture_instance} until the {CHANGE_ROWS_TIMEOUT:?} deadline: {last}"
+            "waited for {count} change rows of {capture_instance} until the {CAPTURE_WAIT_TIMEOUT:?} deadline: {last}"
         );
     }
 
@@ -578,20 +579,35 @@ impl MssqlSourceFixture {
     /// Waits until the capture job has processed the drop of the instance's table, which removes
     /// the instance from `cdc.change_tables`.
     pub async fn wait_until_instance_is_gone(&self, capture_instance: &str) {
-        let mut client = self.client().await.expect("connect to test database");
         let sql = format!(
             "SELECT COUNT(*) FROM cdc.change_tables WHERE capture_instance = N'{capture_instance}'"
         );
-        for _ in 0..JOB_CONTROL_ATTEMPTS * 4 {
-            let rows = execute(&mut client, &sql)
-                .await
-                .expect("count capture instances");
-            if rows.first().and_then(|row| row.get::<i32, _>(0)) == Some(0) {
-                return;
+        // Whether any count returned. A count that waits on a lock says nothing about the instance.
+        let mut answered = false;
+        // One deadline over the connection and every query, as in `wait_for_change_rows`.
+        let counting = async {
+            let mut client = self.client().await.expect("connect to test database");
+            loop {
+                let rows = execute(&mut client, &sql)
+                    .await
+                    .expect("count capture instances");
+                answered = true;
+                if rows.first().and_then(|row| row.get::<i32, _>(0)) == Some(0) {
+                    return;
+                }
+                sleep(JOB_CONTROL_INTERVAL).await;
             }
-            sleep(JOB_CONTROL_INTERVAL).await;
-        }
-        panic!("capture instance {capture_instance} is still listed after its table was dropped");
+        };
+        let finished = timeout_at(Instant::now() + CAPTURE_WAIT_TIMEOUT, counting).await;
+        let last = if answered {
+            "it was still listed at the last count that returned"
+        } else {
+            "no count returned"
+        };
+        assert!(
+            finished.is_ok(),
+            "waited for capture instance {capture_instance} to leave cdc.change_tables until the {CAPTURE_WAIT_TIMEOUT:?} deadline: {last}"
+        );
     }
 
     /// Kills every other session on the test database, which drops the connector's connection.
