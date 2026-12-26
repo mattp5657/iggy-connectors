@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use integration::harness::{TestBinaryError, TestFixture};
 use std::collections::HashMap;
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use uuid::Uuid;
 
 pub const MSSQL_ORDERS_INSTANCE: &str = "dbo_orders";
@@ -62,6 +62,7 @@ const DATABASE_PREFIX_PATTERN: &str = "iggy[_]test[_]%";
 const STALE_DATABASE_MINUTES: u32 = 30;
 const JOB_CONTROL_ATTEMPTS: u32 = 60;
 const JOB_CONTROL_INTERVAL: Duration = Duration::from_millis(500);
+const CHANGE_ROWS_TIMEOUT: Duration = Duration::from_secs(120);
 const BACKUP_DIRECTORY: &str = "/var/opt/mssql/data";
 // A server that stops answering during teardown must not hang the test.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -533,22 +534,36 @@ impl MssqlSourceFixture {
 
     /// Waits until the capture job has written `count` change rows for the instance.
     pub async fn wait_for_change_rows(&self, capture_instance: &str, count: usize) {
-        let mut client = self.client().await.expect("connect to test database");
         let sql = format!("SELECT COUNT(*) FROM cdc.[{capture_instance}_CT]");
-        let mut seen = 0;
-        for _ in 0..JOB_CONTROL_ATTEMPTS * 4 {
-            let rows = execute(&mut client, &sql).await.expect("count change rows");
-            seen = rows
-                .first()
-                .and_then(|row| row.get::<i32, _>(0))
-                .and_then(|rows| usize::try_from(rows).ok())
-                .unwrap_or_default();
-            if seen >= count {
-                return;
+        // `None` until a count returns, so a wait that never got an answer does not read as zero rows.
+        let mut seen = None;
+        // One deadline over the connection and every query. A count that waits on a lock would
+        // otherwise never end, and the last count would never be reported.
+        let counting = async {
+            let mut client = self.client().await.expect("connect to test database");
+            loop {
+                let rows = execute(&mut client, &sql).await.expect("count change rows");
+                let counted = rows
+                    .first()
+                    .and_then(|row| row.get::<i32, _>(0))
+                    .and_then(|rows| usize::try_from(rows).ok())
+                    .unwrap_or_default();
+                seen = Some(counted);
+                if counted >= count {
+                    return;
+                }
+                sleep(JOB_CONTROL_INTERVAL).await;
             }
-            sleep(JOB_CONTROL_INTERVAL).await;
-        }
-        panic!("capture job wrote {seen} of {count} change rows for {capture_instance}");
+        };
+        let finished = timeout_at(Instant::now() + CHANGE_ROWS_TIMEOUT, counting).await;
+        let last = seen.map_or_else(
+            || "no count returned".to_string(),
+            |counted| format!("the last count that returned was {counted}"),
+        );
+        assert!(
+            finished.is_ok(),
+            "waited for {count} change rows of {capture_instance} until the {CHANGE_ROWS_TIMEOUT:?} deadline: {last}"
+        );
     }
 
     /// Runs a query that answers with one word, such as the README's rotation check.
